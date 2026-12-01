@@ -25,6 +25,7 @@ pub mod releases;
 pub mod remote;
 mod reply_access;
 mod restart;
+mod resume;
 pub mod rpc;
 pub mod runtime;
 pub mod server;

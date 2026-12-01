@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, oneshot};
 
+mod holder_log;
 mod persistence;
 use persistence::RegistryWriter;
 
@@ -171,7 +172,8 @@ fn finish_reason(killed: bool, stopping: bool, host_shutdown: bool) -> &'static 
 
 impl Core {
     pub fn start(paths: Paths, info: CoreInfo) -> io::Result<Arc<Core>> {
-        let reg: Registry = read_state(&paths.state.join("terminals.json"))?;
+        let mut reg: Registry = read_state(&paths.state.join("terminals.json"))?;
+        crate::resume::prepare_state(&paths.state, &mut reg);
         let docs_path = paths.state.join("docs.json");
         let docs = read_state(&docs_path).unwrap_or_else(|e| {
             let _ = writeln!(io::stderr(), "core: cannot load documents, starting empty: {e}");
@@ -355,6 +357,10 @@ impl Core {
             .filter(|t| t.is_live() && !(t.program_lost() && t.holder.is_none()) && !adopted.contains(&t.id()))
             .map(|t| t.id())
             .collect();
+        holder_log::startup(&st.reg, &lost);
+        let State { reg, holders, disconnected, .. } = &mut *st;
+        reg.holder_pids
+            .retain(|id, _| disconnected.contains_key(id) || holders.iter().any(|link| &link.instance == id));
         for id in lost {
             self.record_finish(&mut st, id, Exit { code: None, signal: None }, "stopped_by_restart");
         }
@@ -439,11 +445,15 @@ impl Core {
         let (adopted, nudge) = {
             let mut st = self.lock();
             st.disconnected.remove(&welcome.instance);
+            st.reg.holder_pids.insert(welcome.instance.clone(), welcome.pid);
             st.holders.push(link);
             let adopted = self.adopt(&mut st, &welcome, tails);
             self.save(&st);
             adopted
         };
+        for &id in &adopted {
+            self.reconcile_resume(id);
+        }
         let core = self.clone();
         let (instance, path) = (welcome.instance, path.to_path_buf());
         std::thread::spawn(move || core.read_holder(stream, instance, path));
@@ -497,6 +507,10 @@ impl Core {
                 }
             }
             let tail = tails.remove(&id).unwrap_or_default();
+            if let Some(resume) = &mut st.reg.terminals.get_mut(&id).expect("adopted").resume {
+                resume.adopt(h.pid, h.raw_offset);
+                self.resume_output(st, id, &tail, now_ms());
+            }
             let saved = if handover {
                 self.take_saved_screen(id)
             } else {
@@ -505,6 +519,7 @@ impl Core {
             };
             let exact = saved.is_some();
             let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
+            screen.set_xtversion(&st.reg.terminals[&id].identity);
             let replay_from =
                 if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
             // Through a relay, like live output, so requests the screen doesn't keep are seen.
@@ -519,7 +534,6 @@ impl Core {
             }
             let reports = screen.take_status_reports();
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
-            screen.set_xtversion(&rec.identity);
             rec.title = screen.title();
             if let Some(on) = relay.win32_input {
                 rec.win32_input = on;
@@ -609,6 +623,12 @@ impl Core {
         // Kept to the end: dropping it wakes a goodbye, which must find the sweep below counted.
         let link = st.holders.remove(at);
         let current = link.current;
+        let pid = link.pid;
+        let cause = match &ended {
+            Ok(Ok(_)) => std::borrow::Cow::Borrowed("EOF"),
+            Ok(Err(error)) => format!("read error: {error}").into(),
+            Err(_) => "reader panic".into(),
+        };
         if relink {
             drop(st);
             // Fully closed first (its writer holds a copy): an older holder stuck
@@ -616,7 +636,7 @@ impl Core {
             drop(link);
             drop(stream);
             if let Ok(stream) = platform::connect(&socket) {
-                return self.relink(stream, &instance, &socket);
+                return self.relink(stream, &instance, &socket, pid, &cause);
             }
             st = self.lock();
         }
@@ -628,6 +648,10 @@ impl Core {
             .filter(|t| t.is_live() && t.holder.as_deref() == Some(instance.as_str()))
             .map(|t| t.id())
             .collect();
+        let expectation =
+            if !current && theirs.is_empty() && matches!(ended, Ok(Ok(_))) { "expected drain" } else { "unexpected" };
+        holder_log::ended(Some(pid), Some(&instance), cause, theirs.len(), expectation);
+        st.reg.holder_pids.remove(&instance);
         // Its programs may have outlived it (closing the PTY is only a hangup).
         self.sweep_in_background(theirs.iter().filter_map(|id| st.reg.terminals[id].scope.clone()).collect());
         for id in theirs {
@@ -645,7 +669,7 @@ impl Core {
     /// Takes over a holder that still answers after our reading of it failed. If
     /// that fails too (a panic replaying its tails), or keeps happening, it is left
     /// alone: its programs run on, for the next core start to adopt.
-    fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path) {
+    fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path, pid: u32, cause: &str) {
         let last = self.lock().relinked.insert(instance.into(), Instant::now());
         let ours = stream.try_clone();
         // A holder that doesn't answer must not keep `holder_start` (runs, stops) waiting:
@@ -670,12 +694,15 @@ impl Core {
                 Ok(Ok(_))
             );
         if taken {
-            let _ = writeln!(io::stderr(), "core: lost the link to holder {instance}, reconnected");
+            holder_log::ended(Some(pid), Some(instance), format_args!("{cause}; reconnected"), 0, "unexpected");
             return;
         }
-        let _ = writeln!(
-            io::stderr(),
-            "core: lost the link to holder {instance} for good; its terminals wait for the next core start"
+        holder_log::ended(
+            Some(pid),
+            Some(instance),
+            format_args!("{cause}; relink failed; terminals wait for next core start"),
+            0,
+            "unexpected",
         );
         // Closed, so the holder sees us leave instead of waiting on a link nobody reads.
         if let Ok(ours) = ours {
@@ -732,6 +759,9 @@ impl Core {
             (Ok(pid), Some(t)) if t.is_live() => {
                 let restarted = t.reason.is_some();
                 t.pid = Some(pid);
+                if let Some(resume) = &mut t.resume {
+                    resume.set_root(pid);
+                }
                 t.program_started_ms = Some(now_ms());
                 t.reason = None;
                 t.exit_code = None;
@@ -784,6 +814,9 @@ impl Core {
             reason
         };
         if let Some(t) = st.reg.terminals.get_mut(&id) {
+            if let Some(resume) = &mut t.resume {
+                crate::resume::remove_launch(&self.paths.state, resume.launch.take().as_deref());
+            }
             t.first_task_turn = None;
             let change = crate::status::reset(t);
             self.status_changed(st, id, change);
@@ -885,6 +918,11 @@ impl Core {
         {
             let mut st = self.lock();
             for &id in ids {
+                if st.killing.contains(&id)
+                    && let Some(resume) = st.reg.terminals.get_mut(&id).and_then(|t| t.resume.take())
+                {
+                    crate::resume::remove_launch(&self.paths.state, resume.launch.as_deref());
+                }
                 if st
                     .reg
                     .terminals
