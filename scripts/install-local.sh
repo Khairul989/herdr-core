@@ -32,7 +32,7 @@ fi
 # Steps for whoever asked (`hc update` from source sets HC_PROGRESS).
 progress() { [ -z "${HC_PROGRESS:-}" ] || echo "progress: $*" >&2; }
 progress "Building herdr-core (a few minutes)"
-nice -n 10 cargo build --release
+nice -n 10 cargo build --locked --release
 progress "Signing and installing"
 bin="${HC_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$bin"
