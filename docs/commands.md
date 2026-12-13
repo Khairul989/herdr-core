@@ -35,6 +35,10 @@ Talk to programs
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
+Machines
+  machine add|ls|login|update|rename|rm   machines over SSH or a command
+                              (--via 'fly ssh console -a x --pty=false -C')
+
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)
@@ -48,8 +52,6 @@ More
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build
-  machine add|ls|login|update|rename|rm   other machines, over ssh or a command
-                              (--via 'fly ssh console -a x --pty=false -C')
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -314,27 +316,28 @@ List live terminals
 Usage: hc ls [OPTIONS]
 
 Options:
-      --all          Include finished terminals
-      --json         JSON output even in a terminal
-      --label <K=V>  Only terminals carrying all of these labels (repeatable)
-      --table        Print a table even when output is piped
-  -h, --help         Print help
+      --all           Include finished terminals
+      --json          JSON output even in a terminal
+      --on <MACHINE>  List terminals on another machine (see `hc machine ls`)
+      --label <K=V>   Only terminals carrying all of these labels (repeatable)
+      --table         Print a table even when output is piped
+  -h, --help          Print help
 ```
 
 ## hc machine
 
 ```text
-Other machines, reached over ssh
+Other machines
 
 Usage: hc machine [OPTIONS] <COMMAND>
 
 Commands:
   add     Add a machine you reach with ssh: hc machine add vps
-  ls      List the machines added here
+  ls      List machines
   login   Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
   update  Copy this hc there and restart hc there (its terminals keep running)
   rename  Give a machine a new name here
-  rm      Forget a machine (its terminals keep running there)
+  rm      Forget a machine
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -355,7 +358,7 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --via <COMMAND>      Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name. On Windows, a program and its arguments (CommandLineToArgvW split, no shell), with the remote line appended as one argument, no console window; Unix stays an sh line. WSL: --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl
-      --temp               Mark it short-lived (a sandbox for a task), so clients can show it apart from machines that stay. hc treats it like any other; remove it with `hc machine rm`
+      --hidden             Hide from interactive pickers and client sidebars (e.g. short-lived sandboxes). hc treats it like any other machine; remove it with `hc machine rm`
       --install            Copy this hc there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
       --name <NAME>        What to call it here (default: the target's host)
       --session <SESSION>  The hc session on that machine (default: its default)
@@ -380,7 +383,7 @@ Options:
 ## hc machine ls
 
 ```text
-List the machines added here
+List machines
 
 Usage: hc machine ls [OPTIONS]
 
@@ -408,7 +411,7 @@ Options:
 ## hc machine rm
 
 ```text
-Forget a machine (its terminals keep running there)
+Forget a machine
 
 Usage: hc machine rm [OPTIONS] <MACHINE>
 
@@ -417,6 +420,7 @@ Arguments:
 
 Options:
       --json  JSON output even in a terminal
+      --ssh   Remove only the SSH entry, even when a network device has the same name
   -h, --help  Print help
 ```
 
@@ -668,9 +672,9 @@ Arguments:
 
 Options:
       --children <CHILDREN>
-          Wait on children instead: all = until none is working, any = next news or a message to you.
+          Wait on children. Use all until none is working, or any for news or a message to you.
           
-          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working; for the parent itself, also a message typed into it while it worked (reason `message`). A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
+          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working. For the parent itself, a message typed into it while it worked also ends the wait (reason `message`). With no news, message, or working child, `any` returns immediately. A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
           
           [possible values: any, all]
 
